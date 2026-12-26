@@ -71,7 +71,8 @@
 /* ===========================================================================
    Artist Portal — Neon Auth (Better Auth, email + password) + Neon Data API.
    Standalone on purpose: separate from the marketing index.html so untested
-   auth can never break the live gallery. Errors render on-page for debugging.
+   auth can never break the live gallery. Visitors see plain messages; the detail
+   goes to the browser console (never tokens).
 
    SETUP: add this page's URL to Neon Auth "trusted origins / redirect URLs",
    and (if needed) paste the publishable client key below.
@@ -89,9 +90,10 @@ const num = v => Number(v)||0;
 const money = n => "$"+Math.round(num(n)).toLocaleString("en-US");
 const fmtDate = d => d ? new Date(d).toLocaleDateString("en-US",{day:"numeric",month:"short",year:"numeric"}) : "—";
 const cap = s => (s||"").charAt(0).toUpperCase()+(s||"").slice(1);
-const fail = (msg) => { signoutBtn.style.display="none"; app.innerHTML =
-  `<div class="wrap" style="padding-top:40px"><h2 style="font-family:var(--serif);font-weight:500">This needs a tweak</h2>
-   <p class="lead">Paste this to your developer and it'll be a quick fix:</p><div class="err">${esc(msg)}</div></div>`; };
+const CONTACT = `email <a href="mailto:hello@dankomphalos.com">hello@dankomphalos.com</a>`;
+const fail = (what, err) => { if (err) console.error(what, err); app.innerHTML =
+  `<div class="wrap" style="padding-top:40px"><h2 style="font-family:var(--serif);font-weight:500">Something went wrong</h2>
+   <p class="lead">${esc(what)} Please try again in a few minutes. If it keeps happening, ${CONTACT}.</p></div>`; };
 
 let authClient = null;
 let PROFILE = null;
@@ -107,19 +109,12 @@ async function getToken(){
   const r = await fetch(CONFIG.authUrl + "/token", { credentials: "include" });
   const hdr = r.headers.get("set-auth-jwt");
   const body = await r.text();
-  console.log("/token", r.status, "header:", hdr, "body:", body.slice(0,200));
   if (hdr) return hdr;
-  if (!r.ok) throw new Error("Auth /token " + r.status + ": " + body.slice(0,300));
+  if (!r.ok) throw new Error("Auth /token returned " + r.status);
   let j = {}; try { j = JSON.parse(body); } catch(_){}
   const t = j.token || j.jwt || j.access_token || "";
-  if (!t) throw new Error("Auth /token returned no JWT. Body: " + body.slice(0,300));
+  if (!t) throw new Error("Auth /token returned no JWT");
   return t;
-}
-
-// Decode a JWT payload (no verification — just to read claims like `sub` for debugging).
-function jwtPayload(t){
-  try { return JSON.parse(atob(String(t).split(".")[1].replace(/-/g,"+").replace(/_/g,"/"))); }
-  catch(_){ return {}; }
 }
 
 // One door to the Data API. Adds the JWT (+ optional apikey); throws readable errors.
@@ -138,7 +133,7 @@ async function api(path, opts){
 // The logged-in artist's own row (RLS returns only theirs). null if not linked yet.
 async function fetchProfile(){
   const rows = await api("/artists?select=*");
-  if (!Array.isArray(rows)) throw new Error("Profile call returned an unexpected shape:\n" + JSON.stringify(rows).slice(0,300));
+  if (!Array.isArray(rows)) throw new Error("Profile call returned an unexpected shape");
   return rows[0] || null;
 }
 
@@ -158,6 +153,14 @@ async function saveProfile(body){
   const row = Array.isArray(rows) ? rows[0] : rows;
   if (row) PROFILE = row;
   return PROFILE;
+}
+
+// The invite check runs in the database: it refuses any new login whose email isn't on an
+// artist's row, and that refusal reaches this page as a bare server error.
+function authMessage(error, isUp){
+  if (isUp && (!error.status || error.status >= 500 || error.code === "FAILED_TO_CREATE_USER"))
+    return "We couldn't create a login for that email. The portal is invite-only, so use the email Dank Omphalos has on file for you.";
+  return error.message || "That didn't work. Check your email and password and try again.";
 }
 
 function renderLogin(mode){
@@ -186,17 +189,16 @@ function renderLogin(mode){
       const res = isUp
         ? await authClient.signUp.email({ email, password, name: email.split("@")[0] })
         : await authClient.signIn.email({ email, password });
-      console.log(isUp?"signUp.email":"signIn.email", res);
       if (res && res.error){ btn.textContent=orig; btn.disabled=false;
-        msg.innerHTML = `<div class="err">${esc(res.error.message || JSON.stringify(res.error))}</div>`; return; }
+        msg.innerHTML = `<div class="err">${esc(authMessage(res.error, isUp))}</div>`; return; }
       await afterAuth();
     } catch(err){ console.error(err); btn.textContent=orig; btn.disabled=false;
-      msg.innerHTML = `<div class="err">${esc(err && (err.message||err.stack) || String(err))}\n\n(A CORS/network error means this page's URL isn't a trusted origin yet.)</div>`; }
+      msg.innerHTML = `<div class="err">Couldn't reach the sign-in service. Please try again in a few minutes.</div>`; }
   });
 }
 
 async function afterAuth(){
-  let s; try { s = await authClient.getSession(); } catch(e){ return fail("getSession failed:\n"+(e&&e.message||e)); }
+  let s; try { s = await authClient.getSession(); } catch(e){ return fail("We couldn't check your sign-in.", e); }
   const d = s && (s.data || s); const user = d && d.user;
   if (user) routeIn(); else renderLogin("in");
 }
@@ -206,26 +208,18 @@ async function routeIn(){
   signoutBtn.style.display = "";
   app.innerHTML = `<div class="wrap"><p class="lead" style="padding-top:40px">Loading your account…</p></div>`;
   try { PROFILE = await fetchProfile(); }
-  catch(err){ console.error(err); return fail("Couldn't load your profile from the Data API:\n" + (err && err.message || err)
-     + "\n\n(Most often the token step or RLS — confirm the artist's user_id is linked to their row.)"); }
-  if (!PROFILE) return fail(await notLinkedMsg());
+  catch(err){ return fail("We couldn't load your profile.", err); }
+  if (!PROFILE) return renderNotLinked();
   if (!PROFILE.onboarded_at) renderOnboarding("welcome"); else renderDashboard();
 }
 
-// On "not linked", show the identity RLS sees + probe what the SERVER sees + a SQL fix.
-async function notLinkedMsg(){
-  let id = "?", email = "?", sub = "?";
-  try { const s = await authClient.getSession(); const u = ((s && (s.data||s)) || {}).user || {}; id = u.id||"?"; email = u.email||"?"; } catch(_){}
-  try { sub = jwtPayload(await getToken()).sub || "?"; } catch(_){}
-  let server;
-  try { const w = await api("/whoami?select=*"); server = "What the SERVER sees in the Data API request:\n" + JSON.stringify((w && w[0]) || w, null, 2); }
-  catch(e){ server = "whoami probe unavailable (" + (e && e.message || e) + ").\nCreate the whoami view in Neon to enable it."; }
-  return "You're signed in, but no artist row is linked to this login yet.\n\n"
-       + "This page (your JWT):\n  email: " + email + "\n  sub:   " + sub + "\n\n"
-       + server + "\n\n"
-       + "Fix (links your row to THIS login):\n"
-       + "  update artists set user_id = '" + sub + "'\n"
-       + "  where lower(email) = lower('" + email + "');";
+// Signed in, but no artist row comes back for this login. The fix is on our side, so the
+// visitor only needs to know who to contact.
+async function renderNotLinked(){
+  let email = "";
+  try { const s = await authClient.getSession(); email = (((s && (s.data||s)) || {}).user || {}).email || ""; } catch(_){}
+  app.innerHTML = `<div class="wrap" style="padding-top:40px"><h2 style="font-family:var(--serif);font-weight:500">No artist account yet</h2>
+    <p class="lead">You're signed in${email ? " as " + esc(email) : ""}, but this login isn't connected to an artist account. If you've been invited, ${CONTACT} and we'll connect it.</p></div>`;
 }
 
 // The fields an artist controls — each can be shown on the public gallery or kept private.
@@ -289,7 +283,7 @@ function renderOnboarding(mode){
       await saveProfile(body);
       renderDashboard();
     } catch(err){ console.error(err); btn.textContent = orig; btn.disabled = false;
-      msg.innerHTML = `<div class="err">${esc(err && (err.message||err) )}\n\n(If this mentions permission/column, the Data API column grants in schema.sql may need a run.)</div>`; }
+      msg.innerHTML = `<div class="err">Your changes weren't saved. Please try again in a few minutes.</div>`; }
   });
 }
 
@@ -298,9 +292,8 @@ async function renderDashboard(){
   app.innerHTML = `<div class="wrap"><p class="lead" style="padding-top:40px">Loading your account…</p></div>`;
   let rows;
   try { rows = await fetchPieces(); }
-  catch(err){ console.error(err); return fail("Couldn't load your pieces from the Data API:\n" + (err && err.message || err)
-     + "\n\n(Most often the token step or RLS — confirm the artist's user_id is linked.)"); }
-  if (!Array.isArray(rows)) return fail("Data API returned an unexpected shape:\n" + JSON.stringify(rows).slice(0,400));
+  catch(err){ return fail("We couldn't load your pieces.", err); }
+  if (!Array.isArray(rows)) return fail("We couldn't load your pieces.", new Error("Unexpected response shape"));
 
   const held = rows.filter(r=>r.status!=="sold");
   const settled = rows.filter(r=>r.status==="sold");
@@ -341,11 +334,10 @@ signoutBtn.addEventListener("click", async (e)=>{ e.preventDefault(); try{ await
 
 async function init(){
   try { await loadAuth(); }
-  catch(e){ console.error(e); return fail("Couldn't load the auth library from the CDN (better-auth import):\n"
-     + (e && e.message || e) + "\n\n(We may need to pin a version or change the esm.sh path.)"); }
+  catch(e){ return fail("The sign-in page couldn't load.", e); }
   let session;
   try { session = await authClient.getSession(); }
-  catch(e){ console.error(e); return fail("auth.getSession() failed:\n" + (e && e.message || e)); }
+  catch(e){ return fail("We couldn't check your sign-in.", e); }
   const d = session && (session.data || session);
   const user = d && d.user;
   if (user) routeIn(); else renderLogin("in");
